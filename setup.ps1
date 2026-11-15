@@ -56,9 +56,10 @@ sys.path.insert(0, sys.argv[1])
 from pathlib import Path
 from claude_widget import seed_startup_settings_file
 on, tray = seed_startup_settings_file(Path(sys.argv[2]), Path(sys.argv[3]))
-print("on" if on else "off")
-print("tray" if tray else "window")
+print('on' if on else 'off')
+print('tray' if tray else 'window')
 '@
+# Single quotes only: Windows PowerShell 5.1 strips double quotes from native args.
 $seeded = @(python -c $seedPy $repo $settingsPath $startupLnk)
 if ($LASTEXITCODE -ne 0) { throw "Could not read startup settings." }
 $launchOn = $seeded[0] -eq "on"
