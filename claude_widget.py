@@ -292,9 +292,10 @@ def find_grok_cli() -> str | None:
     return shutil.which("grok")
 
 
-def grok_auth_mtime() -> int | None:
+def creds_mtime(name: str) -> int | None:
+    path = {"claude": CREDS_FILE, "grok": GROK_AUTH}.get(name)
     try:
-        return GROK_AUTH.stat().st_mtime_ns
+        return path.stat().st_mtime_ns if path else None
     except OSError:
         return None
 
@@ -3657,20 +3658,21 @@ class UsageWidget(tk.Tk):
         # A local Sign out keeps the credential file. Signing back in reconnects
         # it. A missing file, or tokens the API rejected, has to go through login.
         rejected = (
-            name == "grok" and has_creds and not was_local
+            has_creds and not was_local
             and bool(panel) and panel[0] == "auth"
         )
         if name == "claude":
-            if not has_creds:
+            if not has_creds or rejected:
+                since = creds_mtime(name) if rejected else None
                 if open_claude_login():
-                    self._watch_for_creds(name, time.time() + CREDS_WATCH_S)
+                    self._watch_for_creds(name, time.time() + CREDS_WATCH_S, since)
                 else:
                     url = LOGIN_URLS.get("claude")
                     if url:
                         webbrowser.open(url)
         elif name == "grok" and (not has_creds or rejected):
             self._login_notice = ""
-            since = grok_auth_mtime()
+            since = creds_mtime(name)
             started = open_grok_login() if find_grok_cli() else open_grok_install_and_login()
             if started:
                 self._watch_for_creds(name, time.time() + CREDS_WATCH_S, since)
@@ -3690,20 +3692,20 @@ class UsageWidget(tk.Tk):
         """Refresh as soon as the terminal login writes credentials.
 
         `since` is the previous auth-file mtime. Pass it when a rejected file
-        is already on disk so the watch waits for `grok login` to replace it.
+        is already on disk so the watch waits for the login to replace it.
         """
         if self._destroyed or time.time() > deadline:
             return
         ready = source_has_creds(name)
         if since is not None:
-            ready = ready and grok_auth_mtime() != since
+            ready = ready and creds_mtime(name) != since
         if ready:
             self._login_notice = ""
             self._refresh_account_rows()
             self._manual_refresh()
-            if since is None:
+            if since is None or name != "grok":
                 return
-            since = grok_auth_mtime()
+            since = creds_mtime(name)
         self._after_safe(2000, self._watch_for_creds, name, deadline, since)
 
     def _sign_out(self, name: str) -> None:
