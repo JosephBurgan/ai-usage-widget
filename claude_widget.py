@@ -28,8 +28,12 @@ from ctypes import wintypes
 from datetime import datetime, timezone
 from pathlib import Path
 
-import requests
-from requests.exceptions import HTTPError
+try:
+    import requests
+    from requests.exceptions import HTTPError
+    _MISSING_DEP: ImportError | None = None
+except ImportError as _exc:
+    _MISSING_DEP = _exc
 
 # ── Paths ────────────────────────────────────────────────────────────────────
 
@@ -40,6 +44,58 @@ GROK_AUTH     = HOME / ".grok" / "auth.json"
 SETTINGS_FILE = HOME / ".claude_widget_settings.json"
 CRASH_LOG     = HOME / ".claude_widget_crash.log"
 REPO_DIR     = Path(__file__).resolve().parent
+
+
+def _report_missing_dep(exc: ImportError) -> None:
+    """pythonw would die silently here. Packages pip-installed from a packaged app's
+    shell (e.g. Claude desktop) land in its private AppData, invisible to the taskbar."""
+    from tkinter import messagebox
+
+    def log(line: str) -> None:
+        try:
+            with open(CRASH_LOG, "a", encoding="utf-8") as f:
+                f.write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {line}\n\n")
+        except OSError:
+            pass
+
+    name = exc.name or str(exc)
+    log(f"Missing Python package '{name}' ({sys.executable}), widget can't start")
+    root = tk.Tk()
+    root.withdraw()
+    if not messagebox.askyesno(
+            "AI Usage Widget",
+            f"The Python package '{name}' is missing, so the widget can't start.\n\n"
+            "Install the widget's packages now?", icon="warning"):
+        root.destroy()
+        sys.exit(1)
+    root.title("AI Usage Widget")
+    root.resizable(False, False)
+    tk.Label(root, text="Installing packages…", padx=24, pady=16).pack()
+    root.deiconify()
+    root.update()
+    py = Path(sys.executable).with_name("python.exe")
+    try:
+        r = subprocess.run(
+            [str(py if py.exists() else sys.executable), "-m", "pip", "install",
+             "--user", "-r", str(REPO_DIR / "requirements.txt")],
+            capture_output=True, text=True, timeout=300,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        err = "" if r.returncode == 0 else (r.stderr or r.stdout or "?").strip()[-400:]
+    except (OSError, subprocess.TimeoutExpired) as e:
+        err = str(e)
+    root.withdraw()
+    if err:
+        log(f"Package install failed:\n{err}")
+        messagebox.showerror("AI Usage Widget", f"Install failed:\n\n{err}")
+    else:
+        log("Installed missing packages, relaunching")
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
+    root.destroy()
+    sys.exit(1 if err else 0)
+
+
+if _MISSING_DEP is not None:
+    _report_missing_dep(_MISSING_DEP)
 
 
 # ── Atomic JSON I/O ──────────────────────────────────────────────────────────
