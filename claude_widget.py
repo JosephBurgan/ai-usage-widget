@@ -387,7 +387,7 @@ def parse_chatgpt_usage(limits: dict) -> tuple[list[Row], str]:
         reset = tier.get("resetsAt")
         iso = datetime.fromtimestamp(reset, timezone.utc).isoformat() if reset else ""
         used = max(0.0, min(1.0, float(tier["usedPercent"]) / 100))
-        rows.append((f"Codex {label}", used, _fmt_countdown(iso),
+        rows.append((f"Codex {label}", used, _fmt_countdown(iso, show_minutes=True),
                      _time_progress(iso, duration), _week_notches(duration),
                      _weekly_reset_clock(iso, duration)))
     if not rows:
@@ -395,6 +395,17 @@ def parse_chatgpt_usage(limits: dict) -> tuple[list[Row], str]:
     plan = limits.get("planType") or ""
     return rows, "Pro Lite" if plan.lower() == "prolite" else plan.title()
 
+
+def shared_usage(panel: tuple | None) -> bool:
+    """Pro has a shared allowance. Plus accounts can still have separate limits."""
+    return bool(panel and panel[0] == "ok" and panel[2] in ("Pro", "Pro Lite"))
+
+
+def meter_title(label: str, shared: bool) -> str:
+    # Keep the original Codex labels as stable tray and visibility settings keys.
+    if shared and label.startswith("Codex "):
+        return "ChatGPT + " + label
+    return label
 
 
 CREDS_WATCH_S = 10 * 60
@@ -1109,7 +1120,7 @@ def _week_notches(window_s: int | None) -> int | None:
     return None
 
 
-def _fmt_countdown(resets_at_iso: str) -> str:
+def _fmt_countdown(resets_at_iso: str, *, show_minutes: bool = False) -> str:
     try:
         dt   = datetime.fromisoformat(resets_at_iso.replace("Z", "+00:00"))
         diff = int((dt - datetime.now(timezone.utc)).total_seconds())
@@ -1121,7 +1132,7 @@ def _fmt_countdown(resets_at_iso: str) -> str:
     h, rem = divmod(rem, 3600)
     m = rem // 60
     if d:
-        return f"resets in {d}d {h}h"
+        return f"resets in {d}d {h}h" + (f" {m}m" if show_minutes else "")
     return f"resets in {h}h {m}m" if h else f"resets in {m}m"
 
 
@@ -2199,10 +2210,11 @@ def _draw_split_bars(d, x: int, y: int, w: int, h: int, util: float, segments: i
         if time_tip:
             d.rectangle(((x + gw - time_tip) * s, ty, (x + gw) * s - 1, bottom), fill=track)
         tp = min(max(time_progress, 0.0), 1.0)
-        end = round(gw * tp)
-        if end > 0:
-            d.rounded_rectangle((x * s, ty, (x + end) * s - 1, bottom),
-                                radius=max(0, min(tr, (end * s - 3) // 2)), fill=time_fg,
+        if tp > 0:
+            # Keep the start visible even on a tiny weekly tray meter.
+            end = max(s, round(gw * s * tp))
+            d.rounded_rectangle((x * s, ty, x * s + end - 1, bottom),
+                                radius=max(0, min(tr, (end - 3) // 2)), fill=time_fg,
                                 corners=(not sits, not sits and tp >= 1, tp >= 1, True))
         if time_tick:
             mx = x + gw - time_tick
@@ -2897,6 +2909,7 @@ class UsageWidget(tk.Tk):
         self._last_rows: list[Row] = []
         self._plan = ""
         self._panels: dict[str, tuple] = {}
+        self._retry_at: dict[str, float] = {}
         self._chatgpt_pending = False
         self._chatgpt_connect = False
         self._chatgpt_notice = ""
@@ -2944,6 +2957,7 @@ class UsageWidget(tk.Tk):
         self._readout_tick()
         self._show_event = _k32.CreateEventW(None, False, False, SHOW_EVENT)
         self._show_event_tick()
+        self._tick_codex_clock()
         self._schedule_refresh()
         self._refresh_icons_if_changed()
         if self._start_tray_only():
@@ -3409,13 +3423,17 @@ class UsageWidget(tk.Tk):
         rows = self._readout_rows
         if not rows:
             return None
-        source = SOURCE_TITLE.get(self._tray_meter()[0], "")
+        name = self._tray_meter()[0]
+        shared = name == "chatgpt" and shared_usage(self._panels.get(name))
+        source = "Shared allowance" if shared else SOURCE_TITLE.get(name, "")
         lines = []
         for r in rows:
             when = r[2]
             if len(r) > 5 and r[5]:
                 when = f"{when} ({r[5]})" if when else r[5]
-            lines.append(f"{r[0]}  {min(int(r[1] * 100), 100)}%" + (f"\n{when}" if when else ""))
+            lines.append(f"{meter_title(r[0], shared)}  {min(int(r[1] * 100), 100)}%" + (f"\n{when}" if when else ""))
+        if shared:
+            lines.append("Separate percentages unavailable")
         return source, "\n".join(lines)
 
     # ── performance graphs ──
@@ -3567,7 +3585,9 @@ class UsageWidget(tk.Tk):
             source, label = self._tray_meter()
             util = row[1]
             image = render_tray_icon(util, self._tray_style(), tray_segments(row), row[3])
-            title = f"{SOURCE_TITLE.get(source, source)} {label}: {min(int(util * 100), 100)}%"
+            shared = source == "chatgpt" and shared_usage(self._panels.get(source))
+            title = meter_title(label, True) if shared else f"{SOURCE_TITLE.get(source, source)} {label}"
+            title = f"{title}: {min(int(util * 100), 100)}%"
         try:
             if self.state() == "withdrawn":
                 title = f"{title} — click to open"
@@ -3635,6 +3655,22 @@ class UsageWidget(tk.Tk):
 
     # ── refresh loop ──────────────────────────────────────────────────────────
 
+    def _tick_codex_clock(self) -> None:
+        """Advance reset bars between polls without changing the usage sample."""
+        self._after_safe(60_000, self._tick_codex_clock)
+        panel = self._panels.get("chatgpt")
+        if not panel or panel[0] != "ok":
+            return
+        limits = panel[3]
+        rows, plan = parse_chatgpt_usage(limits)
+        if rows == panel[1]:
+            return
+        self._panels["chatgpt"] = ("ok", rows, plan, limits)
+        if self._source == "chatgpt":
+            self._render(rows)
+        if self._tray_meter()[0] == "chatgpt":
+            self._update_tray_icon()
+
     def _schedule_refresh(self) -> None:
         """Kick off a fetch in a worker thread, dropping any pending timer."""
         if self._destroyed or self._fetch_in_flight:
@@ -3652,6 +3688,10 @@ class UsageWidget(tk.Tk):
             ):
                 panels[name] = ("auth",)
                 continue
+            # A provider's Retry-After only applies to that provider.
+            if self._retry_at.get(name, 0) > time.monotonic() and name in self._panels:
+                panels[name] = self._panels[name]
+                continue
             try:
                 if name == "claude":
                     panels[name] = ("ok", parse_usage(fetch_usage()), claude_plan_label())
@@ -3659,8 +3699,9 @@ class UsageWidget(tk.Tk):
                     rows, plan = parse_grok_usage(fetch_grok_usage())
                     panels[name] = ("ok", rows, plan)
                 elif name == "chatgpt":
-                    rows, plan = parse_chatgpt_usage(fetch_chatgpt_usage())
-                    panels[name] = ("ok", rows, plan)
+                    limits = fetch_chatgpt_usage()
+                    rows, plan = parse_chatgpt_usage(limits)
+                    panels[name] = ("ok", rows, plan, limits)
             except CodexLoginRequired:
                 panels[name] = ("auth",)
             except Exception as exc:  # noqa: BLE001 — one source must not blank the other
@@ -3670,7 +3711,7 @@ class UsageWidget(tk.Tk):
                     panels[name] = ("error", str(exc))
                 backoff = retry_after_seconds(exc)
                 if backoff is not None:
-                    next_delay_s = max(next_delay_s, backoff)
+                    self._retry_at[name] = time.monotonic() + backoff
         self._after_safe(0, self._on_fetch_success, panels, next_delay_s)
 
     def _on_fetch_success(self, panels: dict[str, tuple], next_delay_s: int) -> None:
@@ -3982,6 +4023,8 @@ class UsageWidget(tk.Tk):
         """Plan name at the top of the tab, above every meter."""
         if not plan:
             return
+        if self._source == "chatgpt" and shared_usage(self._panels.get("chatgpt")):
+            plan += " · Shared allowance"
         tk.Label(
             self._body, text=plan, bg=BG, fg=FG_DIM,
             font=("Segoe UI", 7), bd=0, padx=0, pady=0,
@@ -4929,7 +4972,8 @@ class UsageWidget(tk.Tk):
                 sq.configure(cursor="hand2")
                 sq.bind("<Button-1>", lambda _e, l=label, c=swatch: self._pick_grok_category_color(l, c))
 
-        tk.Label(top, text=label, bg=BG, fg=active_fg,
+        shared = self._source == "chatgpt" and shared_usage(self._panels.get("chatgpt"))
+        tk.Label(top, text=meter_title(label, shared), bg=BG, fg=active_fg,
                  font=("Segoe UI", 8), bd=0, padx=0, pady=0).pack(side="left")
         if suffix:
             tk.Label(top, text=suffix, bg=BG, fg=FG_DIM,

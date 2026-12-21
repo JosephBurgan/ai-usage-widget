@@ -14,8 +14,11 @@ The widget refreshes automatically when Codex finishes signing in.
 
 The meters show the percentage used and reset times for each primary or secondary
 window reported by [Codex](https://developers.openai.com/codex/app-server/).
-Some plans report just one window. General ChatGPT message caps and API billing
-are outside this view. Codex handles credentials. **Sign out** disconnects this
+On Pro and Pro Lite the weekly meter shows the [shared ChatGPT and Codex allowance](https://help.openai.com/en/articles/20001625).
+Higher reasoning, voice and image generation draw from it. Instant text replies
+do not. The account limit response does not break down the percentage by product.
+Plus accounts can have different limits during rollout. API billing is outside
+this view. Codex handles credentials. **Sign out** disconnects this
 widget only, so other Codex sessions keep working.
 
 ## Features
