@@ -1,9 +1,22 @@
 # AI Usage Widget
 
 
-A small always-on-top floating window for Windows that shows your Claude.ai plan usage (5-hour, 7-day, Sonnet-only, extra credits) and your Grok usage. Switch with the Claude / Grok tabs. Claude and Grok are on by default. A checked account keeps its tab, and a tab that is not signed in shows a sign-in prompt. Uncheck an account in settings to hide its tab. Weekly bars have a notch at each day boundary. Refreshes on a timer (configurable).
+A small always-on-top floating window for Windows that shows your Claude.ai plan usage (5-hour, 7-day, Sonnet-only, extra credits), Grok usage, and Codex limits for your ChatGPT account. Switch accounts using the tabs. Claude and Grok are on by default. A checked account keeps its tab, and a tab that is not signed in shows a sign-in prompt. Uncheck an account in settings to hide its tab. Weekly bars have a notch at each day boundary. Refreshes on a timer (configurable).
 
 ![widget](docs/screenshot.png)
+
+## ChatGPT and Codex
+
+Install the [Codex CLI](https://developers.openai.com/codex/cli/) or Codex desktop app.
+Enable **ChatGPT** under **≡ → Accounts**. The widget uses your existing Codex
+ChatGPT login. If prompted, choose **Sign in** and finish in your browser.
+The widget refreshes automatically when Codex finishes signing in.
+
+The meters show the percentage used and reset times for each primary or secondary
+window reported by [Codex](https://developers.openai.com/codex/app-server/).
+Some plans report just one window. General ChatGPT message caps and API billing
+are outside this view. Codex handles credentials. **Sign out** disconnects this
+widget only, so other Codex sessions keep working.
 
 ## Features
 

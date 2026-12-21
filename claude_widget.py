@@ -294,16 +294,107 @@ def grok_connected() -> bool:
     return True
 
 
-CHATGPT_AUTH = HOME / ".chatgpt_widget_auth.json"
-
-
-def chatgpt_connected() -> bool:
-    """True when the widget has a saved ChatGPT sign-in. Not built yet."""
+def find_codex_cli() -> str | None:
+    exe = shutil.which("codex.exe") or shutil.which("codex.cmd")
+    if exe:
+        return exe
+    # Explorer-launched widgets may not inherit the desktop app's PATH.
     try:
-        data = _read_json(CHATGPT_AUTH)
-    except (OSError, json.JSONDecodeError):
-        return False
-    return bool(data.get("accessToken") or data.get("access_token"))
+        result = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+             "(Get-AppxPackage OpenAI.Codex).InstallLocation"],
+            capture_output=True, text=True, timeout=8, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        root = result.stdout.strip()
+        if root:
+            candidate = Path(root) / "app" / "resources" / "codex.exe"
+            if candidate.is_file():
+                return str(candidate)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+class CodexLoginRequired(Exception):
+    pass
+
+
+def fetch_chatgpt_usage() -> dict:
+    """Read plan limits through Codex. Credentials stay with the CLI."""
+    exe = find_codex_cli()
+    if not exe:
+        raise CodexLoginRequired
+    with subprocess.Popen(
+        [exe, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    ) as server:
+        timer = threading.Timer(25, server.kill)
+        timer.daemon = True
+        timer.start()
+
+        def request(number, method, params):
+            msg = {"method": method, "params": params}
+            if number is not None:
+                msg["id"] = number
+            server.stdin.write(json.dumps(msg) + "\n")
+            server.stdin.flush()
+            if number is None:
+                return
+            for line in server.stdout:
+                reply = json.loads(line)
+                if reply.get("id") != number or "method" in reply:
+                    continue
+                if "error" in reply:
+                    reason = str(reply["error"]).lower()
+                    if any(s in reason for s in ("401", "unauthorized", "not authenticated",
+                                                  "login required", "refresh token", "sign in")):
+                        raise CodexLoginRequired
+                    raise RuntimeError("Could not read Codex limits. Retry or update Codex.")
+                return reply["result"]
+            raise RuntimeError("Codex stopped responding. Try refreshing.")
+
+        try:
+            request(1, "initialize", {"clientInfo": {"name": "ai_usage_widget", "version": "1.0"}})
+            request(None, "initialized", {})
+            account = request(2, "account/read", {}).get("account") or {}
+            if account.get("type") != "chatgpt":
+                raise CodexLoginRequired
+            return request(3, "account/rateLimits/read", {}).get("rateLimits") or {}
+        finally:
+            timer.cancel()
+            server.stdin.close()
+            try:
+                server.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                server.kill()
+
+
+def parse_chatgpt_usage(limits: dict) -> tuple[list[Row], str]:
+    rows = []
+    for key in ("primary", "secondary"):
+        tier = limits.get(key) or {}
+        if tier.get("usedPercent") is None:
+            continue
+        minutes = tier.get("windowDurationMins") or 0
+        duration = minutes * 60 or None
+        if minutes and minutes % 1440 == 0:
+            label = f"{minutes // 1440}d"
+        elif minutes and minutes % 60 == 0:
+            label = f"{minutes // 60}h"
+        else:
+            label = f"{minutes}m" if minutes else key.title()
+        reset = tier.get("resetsAt")
+        iso = datetime.fromtimestamp(reset, timezone.utc).isoformat() if reset else ""
+        used = max(0.0, min(1.0, float(tier["usedPercent"]) / 100))
+        rows.append((f"Codex {label}", used, _fmt_countdown(iso),
+                     _time_progress(iso, duration), _week_notches(duration),
+                     _weekly_reset_clock(iso, duration)))
+    if not rows:
+        raise RuntimeError("Codex returned no usage windows for this account.")
+    plan = limits.get("planType") or ""
+    return rows, "Pro Lite" if plan.lower() == "prolite" else plan.title()
+
 
 
 CREDS_WATCH_S = 10 * 60
@@ -442,20 +533,17 @@ def source_has_creds(name: str) -> bool:
         return claude_connected()
     if name == "grok":
         return grok_connected()
-    if name == "chatgpt":
-        return chatgpt_connected()
     return False
 
 
 LOGIN_URLS = {
     "claude":  "https://claude.com/product/claude-code",
-    "chatgpt": "https://chatgpt.com",
 }
 
 LOGIN_HINTS = {
     "claude":  "Reads your Claude Code login,\nnot the claude.ai website.\nSign in opens Claude Code in a\nterminal; run /login there.",
     "grok":    "Sign in opens a terminal and runs\ngrok login. Finish it there and\nthis tab updates on its own.",
-    "chatgpt": "Sign in on chatgpt.com.\nUsage meters for ChatGPT\nare not wired up yet.",
+    "chatgpt": "Sign in with ChatGPT in your browser to see Codex usage here.",
 }
 
 GROK_INSTALL_HINT = (
@@ -2809,6 +2897,10 @@ class UsageWidget(tk.Tk):
         self._last_rows: list[Row] = []
         self._plan = ""
         self._panels: dict[str, tuple] = {}
+        self._chatgpt_pending = False
+        self._chatgpt_connect = False
+        self._chatgpt_notice = ""
+        self._refresh_pending = False
         self._source = ""
         self._destroyed   = False
         self._fetch_in_flight = False
@@ -3555,7 +3647,9 @@ class UsageWidget(tk.Tk):
         next_delay_s = self._refresh_min * 60
         panels: dict[str, tuple] = {}
         for name in self._enabled_sources():
-            if not self._source_signed_in(name):
+            if name in self._signed_out_set() or (
+                name != "chatgpt" and not source_has_creds(name)
+            ):
                 panels[name] = ("auth",)
                 continue
             try:
@@ -3564,8 +3658,11 @@ class UsageWidget(tk.Tk):
                 elif name == "grok":
                     rows, plan = parse_grok_usage(fetch_grok_usage())
                     panels[name] = ("ok", rows, plan)
-                else:
-                    panels[name] = ("auth",)
+                elif name == "chatgpt":
+                    rows, plan = parse_chatgpt_usage(fetch_chatgpt_usage())
+                    panels[name] = ("ok", rows, plan)
+            except CodexLoginRequired:
+                panels[name] = ("auth",)
             except Exception as exc:  # noqa: BLE001 — one source must not blank the other
                 if is_auth_error(exc) or isinstance(exc, FileNotFoundError):
                     panels[name] = ("auth",)
@@ -3574,13 +3671,23 @@ class UsageWidget(tk.Tk):
                 backoff = retry_after_seconds(exc)
                 if backoff is not None:
                     next_delay_s = max(next_delay_s, backoff)
-        self._after_safe(0, self._on_fetch_success, panels)
-        self._fetch_in_flight = False
-        self._after_safe(next_delay_s * 1000, self._schedule_refresh,
-                         remember_id=True)
+        self._after_safe(0, self._on_fetch_success, panels, next_delay_s)
 
-    def _on_fetch_success(self, panels: dict[str, tuple]) -> None:
+    def _on_fetch_success(self, panels: dict[str, tuple], next_delay_s: int) -> None:
+        self._fetch_in_flight = False
+        if self._refresh_pending:
+            self._refresh_pending = False
+            self._manual_refresh()
+            return
+        self._after_safe(next_delay_s * 1000, self._schedule_refresh, remember_id=True)
         self._panels = panels
+        if self._chatgpt_connect:
+            self._chatgpt_connect = False
+            if panels.get("chatgpt") == ("auth",) and "chatgpt" not in self._signed_out_set():
+                self._sign_in("chatgpt")
+        if panels.get("chatgpt", (None,))[0] == "ok":
+            self._chatgpt_notice = ""
+        self._refresh_account_rows()
         grok = panels.get("grok")
         if grok and grok[0] == "ok":
             self._login_notice = ""
@@ -3604,6 +3711,8 @@ class UsageWidget(tk.Tk):
     def _source_signed_in(self, name: str) -> bool:
         if name in self._signed_out_set():
             return False
+        if name == "chatgpt":
+            return self._panels.get(name, (None,))[0] == "ok"
         return source_has_creds(name)
 
     def _enabled_sources(self) -> list[str]:
@@ -3696,11 +3805,14 @@ class UsageWidget(tk.Tk):
         if enabled and self._source not in self._enabled_sources():
             self._source = name
         self._show_active()
-        if enabled and name not in self._panels:
+        if enabled and (name not in self._panels or name == "chatgpt"):
             self._manual_refresh()
         return None
 
     def _sign_in(self, name: str) -> None:
+        if name == "chatgpt" and not self._show_source(name):
+            self._settings["show_chatgpt"] = True
+            self._refresh_account_rows()
         was_local = name in self._signed_out_set()
         gone = self._signed_out_set()
         gone.discard(name)
@@ -3709,6 +3821,21 @@ class UsageWidget(tk.Tk):
             save_settings(self._settings)
         except OSError:
             pass
+        if name == "chatgpt":
+            if self._show_source(name):
+                self._source = name
+            self._chatgpt_notice = ""
+            if was_local or name not in self._panels:
+                # Reconnect the existing Codex account before asking for a login.
+                self._chatgpt_connect = True
+                self._manual_refresh()
+            elif not self._chatgpt_pending:
+                self._chatgpt_pending = True
+                self._chatgpt_notice = "Finish ChatGPT sign-in in your browser."
+                self._panels[name] = ("auth",)
+                threading.Thread(target=self._login_chatgpt, daemon=True).start()
+            self._show_active()
+            return
         has_creds = source_has_creds(name)
         panel = self._panels.get(name)
         # A local Sign out keeps the credential file. Signing back in reconnects
@@ -3744,6 +3871,31 @@ class UsageWidget(tk.Tk):
         self._show_active()
         self._manual_refresh()
 
+    def _login_chatgpt(self) -> None:
+        notice = ""
+        try:
+            exe = find_codex_cli()
+            if not exe:
+                notice = "Install Codex CLI or the Codex desktop app, then try again."
+            else:
+                subprocess.run(
+                    [exe, "login"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
+                    timeout=CREDS_WATCH_S, check=True,
+                )
+        except subprocess.TimeoutExpired:
+            notice = "Sign-in timed out. Try again."
+        except (OSError, subprocess.CalledProcessError):
+            notice = "Sign-in failed. Try running codex login in a terminal."
+        self._after_safe(0, self._finish_chatgpt_login, notice)
+
+    def _finish_chatgpt_login(self, notice: str) -> None:
+        self._chatgpt_pending = False
+        self._chatgpt_notice = notice
+        self._show_active()
+        if not notice:
+            self._manual_refresh()
+
     def _watch_for_creds(self, name: str, deadline: float, since: int | None = None) -> None:
         """Refresh as soon as the terminal login writes credentials.
 
@@ -3767,6 +3919,7 @@ class UsageWidget(tk.Tk):
     def _sign_out(self, name: str) -> None:
         gone = self._signed_out_set()
         gone.add(name)
+        self._panels[name] = ("auth",)
         self._settings["signed_out"] = sorted(gone)
         try:
             save_settings(self._settings)
@@ -3779,6 +3932,7 @@ class UsageWidget(tk.Tk):
     def _manual_refresh(self) -> None:
         """User-initiated refresh from the settings panel; debounced via in-flight flag."""
         if self._fetch_in_flight:
+            self._refresh_pending = True
             return
         if self._next_after_id is not None:
             try:
@@ -4849,7 +5003,7 @@ class UsageWidget(tk.Tk):
     def _add_row(self, label: str, util: float, sub: str,
                  time_progress: float | None, day_notches: int | None = None,
                  reset_when: str = "") -> None:
-        pct = min(int(util * 100), 100)
+        pct = min(round(util * 100) if self._source == "chatgpt" else int(util * 100), 100)
         hidden = label in self._hidden
         active_bar = FG_DIM if hidden else bar_color(util)
         time_fg = FG_DIM if hidden else TIME_BAR_FG
@@ -4905,6 +5059,8 @@ class UsageWidget(tk.Tk):
             w.destroy()
 
     def _login_hint(self, name: str) -> str:
+        if name == "chatgpt" and self._chatgpt_notice:
+            return self._chatgpt_notice
         if name == "grok" and self._login_notice:
             return self._login_notice
         if name == "grok" and not find_grok_cli():
@@ -4912,6 +5068,8 @@ class UsageWidget(tk.Tk):
         return LOGIN_HINTS.get(name, "Sign in to connect this account.")
 
     def _login_button_label(self, name: str) -> str:
+        if name == "chatgpt" and self._chatgpt_pending:
+            return "Waiting for browser..."
         if name == "grok" and not find_grok_cli():
             return "Install and sign in"
         return "Sign in"
