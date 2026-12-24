@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import bisect
 import ctypes
+from functools import wraps
 import hashlib
 import json
 import math
@@ -1663,17 +1664,24 @@ def _taskbar_slot(width: int) -> tuple[int, tuple[int, int, int, int]] | None:
     return bar, (x, bt, width, bb - bt)
 
 
-def _taskbar_bg(x: int, y: int) -> str:
-    """Sample the taskbar just left of the slot so the readout blends in."""
+def _taskbar_bg(x: int, y: int, h: int) -> str | None:
+    """Sample both margins outside the readout, away from the icon row."""
     u32, g32 = ctypes.windll.user32, ctypes.windll.gdi32
     hdc = u32.GetDC(None)
+    if not hdc:
+        return None
     try:
-        c = g32.GetPixel(hdc, max(0, x - 3), y + 2)
+        pixels = [g32.GetPixel(hdc, x - dx, y + dy)
+                  for dx, dy in ((3, 3), (12, 3), (24, 3), (6, h - 3), (18, h - 3))
+                  if x >= dx]
     finally:
         u32.ReleaseDC(None, hdc)
-    if c == -1 or c == 0xFFFFFFFF:
-        return "#1c1c1c"
-    return f"#{c & 0xFF:02x}{(c >> 8) & 0xFF:02x}{(c >> 16) & 0xFF:02x}"
+    valid = [c for c in pixels if 0 <= c <= 0xffffff]
+    if len(valid) < 3:
+        return None
+    # Median per channel rejects isolated highlights and icon pixels.
+    return "#" + "".join(f"{sorted((c >> shift) & 255 for c in valid)[len(valid)//2]:02x}"
+                         for shift in (0, 8, 16))
 
 
 def _is_light(hex_color: str) -> bool:
@@ -1791,6 +1799,27 @@ def render_readout_bars(rows: list[Row], w: int, h: int, bg: str):
     return img.resize((w, h), Image.LANCZOS)
 
 
+def _native_taskbar_pixels(method):
+    """Keep the overlay and its pointer coordinates in physical pixels.
+
+    Tk's main window keeps its original scaling and saved positions.
+    """
+    @wraps(method)
+    def run(*args, **kwargs):
+        switch = getattr(ctypes.windll.user32, "SetThreadDpiAwarenessContext", None)
+        if switch is None:
+            return method(*args, **kwargs)
+        switch.argtypes = (ctypes.c_void_p,)
+        switch.restype = ctypes.c_void_p
+        previous = switch(-4)  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+        try:
+            return method(*args, **kwargs)
+        finally:
+            if previous:
+                switch(previous)
+    return run
+
+
 class TaskbarReadout:
     """Owns the reparented window. All calls come from the Tk thread."""
 
@@ -1811,6 +1840,7 @@ class TaskbarReadout:
         self._bar = 0
         self._slot: tuple[int, int, int, int] | None = None
         self._bg = "#1c1c1c"
+        self._next_bg_check = 0.0
         self._data: tuple | None = None
         self._on_click = on_click
         self._tip_for = tip_for       # key -> (title, body) or None
@@ -1821,6 +1851,14 @@ class TaskbarReadout:
 
     def _hwnd(self) -> int:
         return ctypes.windll.user32.GetParent(self._win.winfo_id())
+
+    def _refresh_bg(self, slot) -> None:
+        now = time.monotonic()
+        if slot == self._slot and now < self._next_bg_check:
+            return
+        self._next_bg_check = now + 3
+        x, y, _, h = slot
+        self._bg = _taskbar_bg(x, y, h) or self._bg
 
     def _ensure(self, width_for) -> bool:
         found = _taskbar_slot(0)
@@ -1845,7 +1883,8 @@ class TaskbarReadout:
             # Left clicks and drags are read in _poll_pointer, which also sees
             # the see-through pixels.
             self._lbl = tk.Label(self._win, bd=0, bg=self._bg, cursor="hand2")
-            self._lbl.bind("<Button-3>", lambda e: self._on_right_click(e.x_root, e.y_root))
+            self._lbl.bind("<Button-3>", lambda e: self._root.after_idle(
+                lambda: self._on_right_click(*self._root.winfo_pointerxy())))
             self._win.update_idletasks()
             self._poll_pointer()
             # The main window may be withdrawn at sign-in. Map this window on
@@ -1862,9 +1901,9 @@ class TaskbarReadout:
             u32.SetWindowLongPtrW.argtypes = (wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t)
             u32.SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, bar)
             self._bar = bar
+        self._refresh_bg(slot)
         if slot != self._slot:
             x, y, w, h = slot
-            self._bg = _taskbar_bg(x, y)
             self._win.geometry(f"{w}x{h}+{x}+{y}")
             self._lbl.place(x=0, y=0, width=w, height=h)
             self._win.update_idletasks()
@@ -1933,6 +1972,7 @@ class TaskbarReadout:
         self._tile_x, self._sliding = xs, sliding
         return xs
 
+    @_native_taskbar_pixels
     def _draw(self) -> None:
         if self._args is None:
             return
@@ -2001,6 +2041,7 @@ class TaskbarReadout:
 
     # ── hover tooltip ──
 
+    @_native_taskbar_pixels
     def _poll_pointer(self) -> None:
         """Hover, click and drag, polled rather than bound: see-through pixels
         pass the mouse straight to the taskbar, so Tk never hears about them."""
@@ -2037,10 +2078,10 @@ class TaskbarReadout:
             press, self._press = self._press, None
             if self._drag:
                 self._drag = None
-                self._on_reorder(list(self._order))
+                self._root.after_idle(self._on_reorder, list(self._order))
                 self._draw()
             elif press and press[0] and inside and abs(pt.x - press[1]) <= PERF_DRAG_PX:
-                self._on_click()
+                self._root.after_idle(self._on_click)
         self._down = down
 
         if not self._drag:
@@ -2954,6 +2995,8 @@ class UsageWidget(tk.Tk):
         self._readout_rows: list[Row] = []
         self._readout = TaskbarReadout(self, self._show_and_raise, self._readout_menu,
                                        self._readout_tip, self._perf_reorder)
+        # Realize the main window before switching DPI for the overlay.
+        self.update_idletasks()
         self._readout_tick()
         self._show_event = _k32.CreateEventW(None, False, False, SHOW_EVENT)
         self._show_event_tick()
